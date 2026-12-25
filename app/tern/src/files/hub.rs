@@ -619,13 +619,10 @@ fn copy_note_image(from: &Path, to: &Path) -> Result<bool, Error> {
 				return Ok(false);
 			}
 			let name = to.file_name().unwrap_or_default().to_string_lossy();
-			return Err(Error::Io(
-				stencil_i18n::tr!(
-					"cli.files_hub.a_different_file_has_the_images_name",
-					name = stencil_i18n::Arg::display(&name),
-				)
-				.into_owned(),
-			));
+			return Err(Error::Io(stencil_i18n::tr!(
+				"cli.files_hub.a_different_file_has_the_images_name",
+				name = stencil_i18n::Arg::display(&name),
+			)));
 		},
 		Err(error) => return Err(error.into()),
 	};
