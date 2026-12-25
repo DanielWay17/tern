@@ -1,0 +1,191 @@
+name: Feature check
+
+# Throwaway: lives only on ci/paste-images-notes of a fork, never in the PR.
+on:
+   push:
+      branches: [ci/paste-images-notes]
+
+permissions:
+   contents: read
+
+defaults:
+   run:
+      shell: bash
+
+env:
+   CARGO_TERM_COLOR: never
+   CARGO_INCREMENTAL: '0'
+   NEXTEST_PROFILE: ci
+   PACKAGES: -p tern -p stencil-editor
+
+jobs:
+   plan:
+      runs-on: ubuntu-24.04
+      timeout-minutes: 5
+      outputs:
+         mode: ${{ steps.request.outputs.mode }}
+         filter: ${{ steps.request.outputs.filter }}
+      steps:
+         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+           with: { persist-credentials: false }
+         - id: request
+           run: cat .github/feature-check.request >>"$GITHUB_OUTPUT"
+
+   rust:
+      needs: plan
+      if: needs.plan.outputs.mode != 'mac'
+      name: ${{ matrix.job }}
+      runs-on: ubuntu-24.04
+      timeout-minutes: 120
+      strategy:
+         fail-fast: false
+         matrix:
+            job: ${{ fromJSON(needs.plan.outputs.mode == 'check' && '["clippy"]' || needs.plan.outputs.mode == 'build' && '["build"]' || needs.plan.outputs.mode == 'tern' && '["test-tern","test-tern-it"]' || needs.plan.outputs.mode == 'libs' && '["test-editor"]' || needs.plan.outputs.mode == 'unit' && '["test-tern"]' || needs.plan.outputs.mode == 'rest' && '["test-rest"]' || needs.plan.outputs.mode == 'app' && '["clippy","test-tern","test-tern-it"]' || needs.plan.outputs.mode == 'full' && '["clippy","test-tern","test-tern-it","test-rest"]' || '["clippy","test-tern","test-editor"]') }}
+      steps:
+         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+           with: { persist-credentials: false }
+         - name: Free disk space
+           run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+         - name: Add swap
+           run: |
+              sudo fallocate -l 16G /swap-extra
+              sudo chmod 600 /swap-extra
+              sudo mkswap /swap-extra
+              sudo swapon /swap-extra
+              free -m; df -h /; nproc
+         - name: Install Rust
+           run: rustup toolchain install
+         - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+           with:
+              tool: just,cargo-nextest
+              fallback: none
+         - name: Install Linux test dependencies
+           run: |
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends mold mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri fonts-dejavu-core jq
+              echo 'COMPILER_PATH=/usr/libexec/mold' >>"$GITHUB_ENV"
+         - id: cache
+           uses: actions/cache/restore@v4
+           with:
+              path: |
+                 ~/.cargo/registry
+                 ~/.cargo/git
+                 target
+              key: ${{ matrix.job }}-${{ github.run_id }}
+              restore-keys: |
+                 ${{ matrix.job }}-
+                 ${{ startsWith(matrix.job, 'test-') && 'test-' || matrix.job }}
+         - name: Fetch test assets
+           run: just assets lib app tools/oracle/native
+         - name: Format
+           if: matrix.job == 'clippy'
+           run: just fmt-check
+         - name: Clippy
+           if: matrix.job == 'clippy' && !cancelled()
+           env: { CARGO_BUILD_JOBS: '2' }
+           run: cargo clippy ${{ needs.plan.outputs.mode != 'test' && '--workspace' || '$PACKAGES' }} --all-targets --locked
+         - name: Build dependencies
+           if: matrix.job != 'clippy' && matrix.job != 'test-rest'
+           timeout-minutes: 60
+           env:
+              PACKAGE: ${{ matrix.job == 'test-editor' && 'stencil-editor' || 'tern' }}
+           run: |
+              cargo tree --locked -p "$PACKAGE" --depth 1 -e normal,dev --prefix none --format '{p}' |
+                 awk -v own="$PACKAGE" '$1 != own && /^(stencil|tern)-/ {sub(/^v/, "", $2); print "-p"; print $1 "@" $2}' >"$RUNNER_TEMP/deps"
+              mapfile -t deps < <(paste -d' ' - - <"$RUNNER_TEMP/deps" | sort -u | tr ' ' '\n')
+              echo "$((${#deps[@]} / 2)) direct dependencies"
+              cargo build --locked "${deps[@]}"
+         - uses: actions/cache/save@v4
+           if: matrix.job != 'clippy' && matrix.job != 'test-rest'
+           with:
+              path: |
+                 ~/.cargo/registry
+                 ~/.cargo/git
+                 target
+              key: ${{ matrix.job }}-deps-${{ github.run_id }}
+         - name: Test
+           if: startsWith(matrix.job, 'test-')
+           timeout-minutes: 100
+           env:
+              # Every test of the workspace, in three jobs: tern's own unit tests, its
+              # integration tests and binary, and all other crates.
+              TARGETS: ${{ matrix.job == 'test-editor' && '-p stencil-editor -p stencil-markdown --tests' || matrix.job == 'test-tern-it' && '-p tern --bins --test *' || matrix.job == 'test-rest' && '--workspace --exclude tern --tests' || '-p tern --lib' }}
+              FILTER: ${{ needs.plan.outputs.filter }}
+              CARGO_BUILD_JOBS: ${{ matrix.job == 'test-rest' && '4' || '1' }}
+           run: |
+              set -f # `--test *` is Cargo's pattern, not a file name
+              (while sleep 20; do free -m | awk -v t="$(date +%T)" '/^Mem/ {m=$3} /^Swap/ {print "memory " t " used " m " MB, swap " $3 " MB"}'; done) &
+              watch=$!
+              trap 'kill $watch' EXIT
+              # Capped, so a build that needs too much ends with a log, not with a lost machine.
+              sudo -E env "PATH=$PATH" systemd-run --scope -q --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=12G -p MemorySwapMax=20G \
+                 nice -n 10 cargo nextest run $TARGETS --locked --no-tests=warn -E "$FILTER"
+         - name: Documentation tests
+           if: needs.plan.outputs.mode != 'test' && !cancelled() && (matrix.job == 'test-tern-it' || matrix.job == 'test-rest')
+           timeout-minutes: 40
+           env: { CARGO_BUILD_JOBS: '1' }
+           run: cargo test --doc --locked ${{ matrix.job == 'test-rest' && '--workspace --exclude tern' || '-p tern' }}
+         - name: Memory kills
+           if: failure()
+           run: sudo dmesg | grep -iE 'out of memory|oom' | tail -20 || true; df -h /
+         - name: Build
+           if: matrix.job == 'build'
+           env: { CARGO_BUILD_JOBS: '1' }
+           run: cargo build -p tern --bin tern --locked
+         - if: matrix.job == 'build'
+           uses: actions/upload-artifact@v4
+           with:
+              name: tern-linux
+              path: target/debug/tern
+              retention-days: 7
+         - uses: actions/cache/save@v4
+           if: always() && !cancelled()
+           with:
+              path: |
+                 ~/.cargo/registry
+                 ~/.cargo/git
+                 target
+              key: ${{ matrix.job }}-${{ github.run_id }}
+
+   lint:
+      needs: plan
+      if: needs.plan.outputs.mode == 'full'
+      runs-on: ubuntu-24.04
+      timeout-minutes: 15
+      steps:
+         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+           with: { persist-credentials: false }
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+           with: { bun-version: 1.4.5 }
+         - run: |
+              bun install --frozen-lockfile
+              bun run lint
+
+   other-os:
+      needs: plan
+      if: needs.plan.outputs.mode == 'full' || needs.plan.outputs.mode == 'app' || needs.plan.outputs.mode == 'mac'
+      name: clippy-${{ matrix.os }}
+      runs-on: ${{ matrix.os }}
+      timeout-minutes: 90
+      strategy:
+         fail-fast: false
+         matrix:
+            include: ${{ fromJSON(needs.plan.outputs.mode == 'mac' && '[{"os":"macos-latest","recipe":"check-macos","jobs":"1"}]' || '[{"os":"macos-latest","recipe":"check-macos","jobs":"1"},{"os":"windows-latest","recipe":"check-windows","jobs":"2"}]') }}
+      env:
+         CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+      steps:
+         - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+           with: { persist-credentials: false }
+         - name: Install Rust
+           run: rustup toolchain install
+         - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
+           with: { tool: just, fallback: none }
+         - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+           with: { python-version: '3.13' }
+         - name: Clippy
+           run: |
+              if [[ $RUNNER_OS == Windows ]]; then
+                 python3() { python "$@"; }
+                 export -f python3
+              fi
+              just ${{ matrix.recipe }}
