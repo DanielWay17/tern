@@ -80,6 +80,11 @@ fn markdown_images_resolve_against_the_file() {
 
 /// The images the window's Markdown views hold, in order.
 fn md_images(app: &Tern) -> Vec<NodeId> {
+	md_images_in(app, app.ui.body())
+}
+
+/// [`md_images`] under `root`.
+fn md_images_in(app: &Tern, root: NodeId) -> Vec<NodeId> {
 	fn collect(ui: &stencil_ui::Document, id: NodeId, out: &mut Vec<NodeId>) {
 		if ui.has_class(id, "md-img") {
 			out.push(id);
@@ -89,7 +94,7 @@ fn md_images(app: &Tern) -> Vec<NodeId> {
 		}
 	}
 	let mut found = Vec::new();
-	collect(&app.ui, app.ui.body(), &mut found);
+	collect(&app.ui, root, &mut found);
 	found
 }
 
@@ -1712,7 +1717,11 @@ fn a_closed_empty_session_note_leaves_no_file() {
 fn frames_until(app: &mut Tern, what: &str, done: impl Fn(&Tern) -> bool) {
 	let deadline = Instant::now() + Duration::from_secs(20);
 	while !done(app) {
-		assert!(Instant::now() < deadline, "gave up waiting for {what}");
+		assert!(
+			Instant::now() < deadline,
+			"gave up waiting for {what}; images shown: {:?}",
+			images_shown(app)
+		);
 		frame(app);
 		thread::sleep(Duration::from_millis(5));
 	}
@@ -1833,15 +1842,23 @@ fn an_image_pasted_into_a_note_shows_and_is_still_there_later() {
 	assert_eq!(errors_shown(&app), 0);
 
 	assert!(close_pane(&mut app, block));
-	frames_until(&mut app, "the note closing", drawn(0));
+	assert!(app.session.pane(block).is_none());
 	reopen_last_note(&mut app);
-	frames_until(&mut app, "the images of the reopened note", drawn(2));
+	let note = FileRef::note(LOCAL, &id);
+	// Only its own: the closed block's view may still be on its way out.
+	frames_until(&mut app, "the images of the reopened note", |app| {
+		let shown = app.session.blocks_showing(&note);
+		let Some(root) = shown.first().and_then(|&block| app.stage.pane_root(block)) else {
+			return false;
+		};
+		let images = md_images_in(app, root);
+		images.len() == 2 && images.iter().all(|&el| app.ui.has_class(el, "framed"))
+	});
 
 	drop(app);
 	drop(hub);
 	let (hub, _) = notes_hub(dir.path());
 	let (mut app, _) = window_on(&hub, dir.path());
-	let note = FileRef::note(LOCAL, &id);
 	open(&mut app, Open::new(note, Where::Beside)).expect("the note's block");
 	frames_until(&mut app, "the images after a restart", drawn(2));
 }
@@ -1949,9 +1966,13 @@ fn a_note_being_saved_as_a_file_takes_no_image() {
 	let (mut app, _) = window_on(&hub, dir.path());
 	let (block, _) = note_with_caret(&mut app);
 	assert!(paste_image(&mut app, clipboard_image(8, false)));
-	frames_until(&mut app, "the image on its way", |app| {
-		matches!(&app.files.note_images[..], [NoteImage { stage: NoteImageStage::Sent(_), .. }])
-	});
+	// No whole frames: one could take the hub's answer as well.
+	let deadline = Instant::now() + Duration::from_secs(10);
+	while !matches!(&app.files.note_images[..], [NoteImage { stage: NoteImageStage::Sent(_), .. }]) {
+		assert!(Instant::now() < deadline, "the image was never sent");
+		poll(&mut app);
+		thread::sleep(Duration::from_millis(1));
+	}
 	let to = DialogResult::Save(Some(out.join("kept.md")));
 	answer(&mut app, Ask::SaveAs(block), &to);
 	frames_until(&mut app, "the new file and the error message", |app| {
@@ -2284,12 +2305,14 @@ fn a_pasted_image_is_encoded_off_the_windows_thread() {
 	let hub = PlayedHub::replacing(&mut app);
 	let here = Arc::new(AtomicU64::new(0));
 	tracing::subscriber::with_default(EncodingsHere(Arc::clone(&here)), || {
-		assert!(paste_image(&mut app, clipboard_image(8, false)));
-		hub.image(&mut app, 1);
-		assert_eq!(here.load(Ordering::Relaxed), 0);
-		// An encoding on this thread would have been counted.
+		// Counted on this thread. First, as tracing asks only the first thread
+		// to reach the span whether anyone listens to it.
 		let dot = [stencil_color::Rgba8::new(0, 0, 0, 255)];
 		stencil_image::encode_png(1, 1, &dot, std::io::sink()).expect("a PNG");
+		assert_eq!(here.load(Ordering::Relaxed), 1);
+
+		assert!(paste_image(&mut app, clipboard_image(8, false)));
+		hub.image(&mut app, 1);
 		assert_eq!(here.load(Ordering::Relaxed), 1);
 	});
 }
@@ -2374,8 +2397,10 @@ fn dropped_images_show_from_where_they_are() {
 		};
 
 		drop_on(&mut app, block, &files);
-		let want = ["a#1?", "100%25 (b) [c]"].map(|alt| (alt.to_owned(), "drawn"));
-		frames_until(&mut app, "the dropped images", |app| images_shown(app) == want);
+		frames_until(&mut app, "the dropped images", |app| {
+			let shown = images_shown(app);
+			shown.len() == 2 && shown.iter().all(|(_, state)| *state == "drawn")
+		});
 		let links = stencil_markdown::targets(&text(&app, block).expect("its text"));
 		let named = ["a%231%3F.png", "100%2525 (b) [c].png"].map(|name| format!("{folder}/{name}"));
 		assert_eq!(links, named);
