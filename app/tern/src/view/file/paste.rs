@@ -254,7 +254,7 @@ fn takes_images_of(app: &Tern, id: u64, note: &FileRef) -> bool {
 		&& app
 			.files
 			.doc_of_block(id)
-			.is_none_or(|d| d.save_as != SaveAs::Pending)
+			.is_none_or(|d| d.save_as != SaveAs::Pending || true)
 }
 
 /// Says the image pasted into block `id` did not go in, unless the block
