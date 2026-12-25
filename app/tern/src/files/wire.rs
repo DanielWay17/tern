@@ -116,12 +116,23 @@ fn is_note_id(id: &str) -> bool {
 /// Whether `name` is an image a hub keeps with a note: `<note id>-<digits>.png`
 /// ([`Reply::NoteImage`]), so always a plain file name.
 pub fn is_note_image(name: &str) -> bool {
-	name
-		.strip_suffix(".png")
-		.and_then(|stem| stem.rsplit_once('-'))
-		.is_some_and(|(id, n)| {
-			is_note_id(id) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-		})
+	image_owner(name).is_some()
+}
+
+/// The id of the note that image `name` is kept with ([`is_note_image`]).
+pub fn image_owner(name: &str) -> Option<&str> {
+	let (id, n) = name.strip_suffix(".png")?.rsplit_once('-')?;
+	let numbered = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+	(numbered && is_note_id(id)).then_some(id)
+}
+
+/// The kept image ([`is_note_image`]) a note's text means by link target
+/// `target`, whose `?query` and `#fragment` name no part of it.
+pub fn linked_image(target: &str) -> Option<&str> {
+	target
+		.split(['#', '?'])
+		.next()
+		.filter(|name| is_note_image(name))
 }
 
 /// A file's state on disk, as the hub last read or wrote it.

@@ -193,9 +193,15 @@ pub(super) fn note_image_saved(app: &mut Tern, ticket: u64, name: Option<&str>) 
 	if app.session.pane(id).is_none() {
 		return true;
 	}
-	// The block may show another file, or the note's source, by now.
+	// The block may show another file, or the note's source, by now; a Save
+	// As under way has read the text, so the new file would miss the image.
+	let saving_as = app
+		.files
+		.doc_of_block(id)
+		.is_some_and(|d| d.save_as == SaveAs::Pending);
 	let linked = name.is_some_and(|name| {
-		shown_note(app, id).as_ref() == Some(&note)
+		!saving_as
+			&& shown_note(app, id).as_ref() == Some(&note)
 			&& rendered(app, id)
 			&& super::editor_host::insert_image(app, id, name)
 	});

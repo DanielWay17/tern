@@ -865,6 +865,20 @@ enum Leave {
 	Stage,
 }
 
+/// Where a note's Save As stands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SaveAs {
+	/// None under way.
+	#[default]
+	Idle,
+	/// Its hub has not answered: the note is not closed (which would delete
+	/// it) and takes no image (the new file would not get it).
+	Pending,
+	/// The last one failed: the block says so until the user saves again,
+	/// whatever the note's own saves do.
+	Failed,
+}
+
 /// One open file.
 struct Doc {
 	/// The client's id for it.
@@ -913,6 +927,8 @@ struct Doc {
 	saved_undo:  usize,
 	/// The last save failed (the block shows why, with the fix).
 	save_failed: Option<SaveFailed>,
+	/// Where its Save As stands, for a note.
+	save_as:     SaveAs,
 	/// Blocks leaving once this save finishes.
 	leaving:     Vec<(u64, Leave)>,
 	/// The user kept their text over this disk version (its hash): the next
@@ -966,6 +982,21 @@ struct Mine {
 }
 
 impl Doc {
+	/// A Save As of this note was sent to its hub.
+	fn save_as_sent(&mut self) {
+		self.save_as = SaveAs::Pending;
+		self.save_failed = None;
+	}
+
+	/// No answer to a Save As under way comes any more: the blocks waiting
+	/// for it stay.
+	fn save_as_lost(&mut self) {
+		if self.save_as == SaveAs::Pending {
+			self.save_as = SaveAs::Idle;
+			self.leaving.clear();
+		}
+	}
+
 	/// Its stored git versions as a hover card takes them ([`peeked`]).
 	fn peek_git(&self) -> PeekGit {
 		if self.git_known {
@@ -998,6 +1029,7 @@ impl Doc {
 			saved: None,
 			saved_undo: 0,
 			save_failed: None,
+			save_as: SaveAs::Idle,
 			leaving: Vec::new(),
 			over: None,
 			size: 0,

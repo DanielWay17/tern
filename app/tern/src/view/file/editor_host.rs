@@ -276,6 +276,9 @@ pub(in crate::view) fn save(app: &mut Tern, id: u64, req: SaveRequest) {
 		d.saving = Some(now);
 		d.savers.push_back(None);
 		d.save_failed = None;
+		if req.as_path.is_some() && d.file.is_note() {
+			d.save_as_sent();
+		}
 		d.over.take()
 	});
 	app.files.client.save(doc, req.as_path, over);

@@ -1834,6 +1834,120 @@ fn an_image_pasted_into_a_note_shows_and_is_still_there_later() {
 	frames_until(&mut app, "the images after a restart", drawn(2));
 }
 
+/// Save As of a note with an image: the block stays the note while it fails,
+/// and shows the new file, its image beside it, once it is written.
+#[test]
+fn save_as_keeps_the_note_until_the_file_is_written() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let out = dir.path().join("out");
+	std::fs::create_dir(&out).expect("a folder");
+	let out = dunce::canonicalize(out).expect("canonical");
+	let (hub, notes) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, id) = note_with_caret(&mut app);
+	assert!(paste_image(&mut app, clipboard_image(40, false)));
+	let image = format!("{id}-1.png");
+	let file = notes.join(format!("{id}.md"));
+	frames_until(&mut app, "the note saving itself", |_| {
+		std::fs::read_to_string(&file).is_ok_and(|text| text.contains(&image))
+	});
+	let to = out.join("kept.md");
+	let save_as = |app: &mut Tern| {
+		answer(app, Ask::SaveAs(block), &DialogResult::Save(Some(to.clone())));
+	};
+
+	std::fs::write(out.join(&image), "someone's").expect("another file");
+	save_as(&mut app);
+	frames_until(&mut app, "the failed save", |app| {
+		app.files
+			.doc_of_block(block)
+			.is_some_and(|d| d.save_failed.is_some())
+	});
+	assert_eq!(shown_note(&app, block), Some(FileRef::note(LOCAL, &id)));
+	assert!(!to.exists());
+
+	// Closed before the answer: the note is still there to be saved, and
+	// its own save of the text just typed leaves the message up.
+	crate::view::stage::focus_grid(&mut app);
+	app.ui
+		.handle_input(stencil_ui::InputEvent::Text(" again".into()));
+	deliver(&mut app);
+	save_as(&mut app);
+	close_pane(&mut app, block);
+	frames_until(&mut app, "the note saving what was typed", |_| {
+		std::fs::read_to_string(&file).is_ok_and(|text| text.contains("again"))
+	});
+	for _ in 0..20 {
+		frame(&mut app);
+		thread::sleep(Duration::from_millis(5));
+	}
+	assert_eq!(shown_note(&app, block), Some(FileRef::note(LOCAL, &id)));
+	let failed = app
+		.files
+		.doc_of_block(block)
+		.map(|d| d.save_failed.is_some());
+	assert_eq!(failed, Some(true));
+	assert!(app.files.closing.is_empty(), "nothing deletes the note later");
+
+	std::fs::remove_file(out.join(&image)).expect("out of the way");
+	save_as(&mut app);
+	frames_until(&mut app, "the block showing the new file", |app| shown_note(app, block).is_none());
+	let shown = app
+		.session
+		.pane(block)
+		.and_then(Pane::file)
+		.expect("a file");
+	assert_eq!(shown.file, FileRef { host: LOCAL, path: to.clone() });
+	assert_eq!(pngs_in(&out), [image]);
+
+	// Read anew, the image comes from beside the file.
+	assert!(close_pane(&mut app, block));
+	frames_until(&mut app, "the note's image going", |_| pngs_in(&notes).is_empty());
+	open(&mut app, Open::new(FileRef { host: LOCAL, path: to }, Where::Beside)).expect("a block");
+	frames_until(&mut app, "the image beside the file", |app| {
+		matches!(&images_shown(app)[..], [(_, "drawn")])
+	});
+}
+
+/// A note closed before Save As is answered closes once the file is written,
+/// with no Undo.
+#[test]
+fn a_note_closed_while_save_as_runs_goes_once_the_file_is_written() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, _) = note_with_caret(&mut app);
+	let to = dir.path().join("kept.md");
+	answer(&mut app, Ask::SaveAs(block), &DialogResult::Save(Some(to.clone())));
+	close_pane(&mut app, block);
+	assert!(shown_note(&app, block).is_some(), "it waits for the answer");
+	frames_until(&mut app, "the block closing", |app| app.session.pane(block).is_none());
+	assert_eq!(std::fs::read_to_string(&to).expect("the file").trim_end(), "Look");
+	assert!(app.files.closing.is_empty());
+}
+
+/// An image the hub keeps while Save As runs would be missing beside the new
+/// file: an error message says so and nothing links to it.
+#[test]
+fn a_note_being_saved_as_a_file_takes_no_image() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let out = dir.path().join("out");
+	std::fs::create_dir(&out).expect("a folder");
+	let (hub, notes) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, _) = note_with_caret(&mut app);
+	assert!(paste_image(&mut app, clipboard_image(8, false)));
+	frames_until(&mut app, "the image on its way", |app| !app.files.note_images.is_empty());
+	let to = DialogResult::Save(Some(out.join("kept.md")));
+	answer(&mut app, Ask::SaveAs(block), &to);
+	frames_until(&mut app, "the new file and the error message", |app| {
+		shown_note(app, block).is_none() && errors_shown(app) == 1
+	});
+	assert_eq!(text(&app, block).as_deref().map(str::trim_end), Some("Look"));
+	frames_until(&mut app, "the note's image going", |_| pngs_in(&notes).is_empty());
+	assert!(pngs_in(&out).is_empty());
+}
+
 /// The image goes to the hub of the note's own host, not this machine's.
 #[test]
 fn a_pasted_image_goes_to_the_notes_own_host() {

@@ -212,10 +212,12 @@ pub fn fetch_asset(app: &mut Tern, id: u64, file: &FileRef, path: &str) {
 /// its name's. An image kept with a note is `note:<name>`, which the note's
 /// hub reads ([`wire::Request::SaveNoteImage`]).
 pub(super) fn asset_path(base: &FileRef, src: &str) -> PathBuf {
-	let src = src.split(['#', '?']).next().unwrap_or(src);
-	if base.is_note() && wire::is_note_image(src) {
-		return PathBuf::from(format!("{}{src}", wire::NOTE_PREFIX));
+	if base.is_note()
+		&& let Some(name) = wire::linked_image(src)
+	{
+		return PathBuf::from(format!("{}{name}", wire::NOTE_PREFIX));
 	}
+	let src = src.split(['#', '?']).next().unwrap_or(src);
 	if let Some((path, ..)) = super::paths::file_url(src, base.host, &base.dir()) {
 		return normalize(&path);
 	}

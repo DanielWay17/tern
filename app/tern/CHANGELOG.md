@@ -15,7 +15,11 @@ versions (`src/changelog.rs`).
 
 ### Added
 
-- **Images in notes**: paste a screenshot into a note, on this computer or a remote host, and it stays with the note
+- **Images in notes**: paste a screenshot into a note, on this computer or a remote host; it stays with the note, and Save As copies it beside the new file
+
+### Fixed
+
+- A note whose Save As failed showed the new file anyway, and its latest text could stay unsaved
 
 ## 1.0.4
 

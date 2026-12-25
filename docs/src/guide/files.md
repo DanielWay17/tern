@@ -125,6 +125,10 @@ note, on the note's host, up to 20 MB per image as PNG. Paste in the formatted
 view: the Markdown source takes no images. A remote host needs a Tern that
 keeps images too; update it if the paste fails.
 
+Deleting the note deletes the images pasted into it. **Save as…** copies the
+pasted images the text links to beside the new file. It fails, and the note
+stays, when a different file there has an image's name.
+
 ## Language servers
 
 Open a source file to start an installed language server on **the host that owns the file**.
