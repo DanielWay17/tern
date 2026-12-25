@@ -381,9 +381,9 @@ pub struct Files {
 	last_handle:          u64,
 	/// Stats [`stat`] asked, by ticket, and where each answer goes.
 	stats:                Vec<(u64, StatReply)>,
-	/// Pasted images on their way to their notes' hubs, by ticket, and the
-	/// block and note each goes into ([`save_with_note`]).
-	note_images:          Vec<(u64, u64, FileRef)>,
+	/// Pasted images on their way into their notes, in the order pasted
+	/// ([`save_with_note`]).
+	note_images:          Vec<NoteImage>,
 	/// Byte fetches of blocks that ended ([`fetch_bytes`]): block, key,
 	/// bytes or why not.
 	arrived:              Vec<(u64, String, Fetched)>,

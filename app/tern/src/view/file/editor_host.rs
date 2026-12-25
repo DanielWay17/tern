@@ -5,6 +5,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
 use stencil_editor::{
 	EditorAction, EditorData, EditorPolicy, FileView, VideoFocus, VideoHandle, VideoView,
+	markdown::MarkdownEditor,
 };
 
 use super::*;
@@ -389,15 +390,33 @@ pub(super) fn paste_image_with(app: &mut Tern, id: u64, image: stencil_window::I
 	}
 }
 
-/// Inserts an image linking to `name` at the caret of file block `id`'s
+/// Inserts an image linking to `name` over the selection of file block `id`'s
 /// Markdown view; whether it went in.
-pub(super) fn insert_image(app: &mut Tern, id: u64, name: &str) -> bool {
+#[cfg(native)]
+fn insert_image(app: &mut Tern, id: u64, name: &str) -> bool {
+	insert_with(app, id, |ui, md, doc| md.insert_image(ui, doc, name))
+}
+
+/// Inserts an image linking to `name` at the caret of file block `id`'s
+/// Markdown view, keeping selected text: the user may have selected it since
+/// the paste. Whether it went in.
+pub(super) fn insert_note_image(app: &mut Tern, id: u64, name: &str) -> bool {
+	insert_with(app, id, |ui, md, doc| md.insert_image_at_caret(ui, doc, name))
+}
+
+/// Runs `insert` on file block `id`'s Markdown view and forwards the changes
+/// it made; whether it made any.
+fn insert_with(
+	app: &mut Tern,
+	id: u64,
+	insert: impl FnOnce(&mut UiDocument, &mut MarkdownEditor, &mut Document) -> Vec<Transaction>,
+) -> bool {
 	let txs = file_handle(app, id)
 		.and_then(|handle| {
 			handle.with(&mut app.ui, |ui, view, doc| {
 				let doc = doc?;
 				let md = view.markdown()?;
-				md.with_view(ui, |ui, md| md.insert_image(ui, doc, name))
+				md.with_view(ui, |ui, md| insert(ui, md, doc))
 			})
 		})
 		.flatten()

@@ -1779,6 +1779,13 @@ fn errors_shown(app: &Tern) -> usize {
 		.count()
 }
 
+/// Takes the messages away: a new one replaces the one before it.
+fn clear_toasts(app: &mut Tern) {
+	for toast in app.ui.query_all_in(app.ui.body(), ".toast").unwrap() {
+		app.ui.remove(toast);
+	}
+}
+
 /// The PNG files in `dir`, sorted.
 fn pngs_in(dir: &Path) -> Vec<String> {
 	let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -1937,7 +1944,9 @@ fn a_note_being_saved_as_a_file_takes_no_image() {
 	let (mut app, _) = window_on(&hub, dir.path());
 	let (block, _) = note_with_caret(&mut app);
 	assert!(paste_image(&mut app, clipboard_image(8, false)));
-	frames_until(&mut app, "the image on its way", |app| !app.files.note_images.is_empty());
+	frames_until(&mut app, "the image on its way", |app| {
+		matches!(&app.files.note_images[..], [NoteImage { stage: NoteImageStage::Sent(_), .. }])
+	});
 	let to = DialogResult::Save(Some(out.join("kept.md")));
 	answer(&mut app, Ask::SaveAs(block), &to);
 	frames_until(&mut app, "the new file and the error message", |app| {
@@ -1990,6 +1999,8 @@ fn an_image_that_cannot_be_kept_shows_an_error_and_no_link() {
 		} else {
 			let older = crate::daemon::wire::NOTE_IMAGE_LEVEL - 1;
 			app.files.client.connect(LOCAL, &Client::replaying(older));
+			// The link it replaced is gone before the paste.
+			poll(&mut app);
 			clipboard_image(8, false)
 		};
 		assert!(paste_image(&mut app, image));
@@ -1997,6 +2008,285 @@ fn an_image_that_cannot_be_kept_shows_an_error_and_no_link() {
 		assert_eq!(text(&app, block).as_deref().map(str::trim_end), Some("Look"));
 		assert!(pngs_in(&notes).is_empty());
 	}
+}
+
+/// This machine's hub played by the test: the window's link to it, and what
+/// the window sent over it.
+#[cfg(desktop)]
+struct PlayedHub {
+	link: Client,
+	sent: Arc<parking_lot::Mutex<Vec<crate::daemon::wire::Request>>>,
+}
+
+#[cfg(desktop)]
+impl PlayedHub {
+	/// Links `app` to it in place of the hub that loaded its files.
+	fn replacing(app: &mut Tern) -> Self {
+		let level = crate::daemon::wire::VERSION;
+		let (link, sent) = crate::daemon::client::recording(level, None);
+		app.files.client.connect(LOCAL, &link);
+		poll(app);
+		Self { link, sent }
+	}
+
+	/// The images it was sent, in order: the request each answer names, and
+	/// the image's width.
+	fn images(&self) -> Vec<(u64, u32)> {
+		let sent = self.sent.lock();
+		sent
+			.iter()
+			.filter_map(|request| match request {
+				crate::daemon::wire::Request::File(wire::Request::SaveNoteImage {
+					id, png, ..
+				}) => {
+					let width = png[16..20].try_into().expect("a PNG's header");
+					Some((*id, u32::from_be_bytes(width)))
+				},
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// Runs frames until it was sent image number `n` (from 1): its request.
+	fn image(&self, app: &mut Tern, n: usize) -> u64 {
+		frames_until(app, "an image reaching the hub", |_| self.images().len() >= n);
+		self.images()[n - 1].0
+	}
+
+	/// Answers request `id`: the image is kept as `name`, or it failed.
+	fn answer(&self, id: u64, name: Option<&str>) {
+		let reply = match name {
+			Some(name) => wire::Reply::NoteImage { id, name: name.to_owned() },
+			None => wire::Reply::Failed { id, error: wire::Error::Io(String::from("disk full")) },
+		};
+		self.link.replay(crate::daemon::wire::Reply::File(reply));
+	}
+}
+
+/// Runs frames for as long as anything wrong would take to show.
+#[cfg(desktop)]
+fn settle(app: &mut Tern) {
+	for _ in 0..40 {
+		frame(app);
+		thread::sleep(Duration::from_millis(5));
+	}
+}
+
+/// Images pasted in a row reach the hub one at a time, each after the answer
+/// to the one before, in the order pasted though the first takes longest to
+/// encode.
+#[cfg(desktop)]
+#[test]
+fn images_pasted_in_a_row_are_sent_one_at_a_time_in_order() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, _) = note_with_caret(&mut app);
+	let hub = PlayedHub::replacing(&mut app);
+	for side in [900, 9, 10] {
+		assert!(paste_image(&mut app, clipboard_image(side, side == 900)));
+	}
+	for (n, name) in ["a-1.png", "a-2.png", "a-3.png"].into_iter().enumerate() {
+		let asked = hub.image(&mut app, n + 1);
+		settle(&mut app);
+		assert_eq!(hub.images().len(), n + 1, "the next one waits for the answer");
+		hub.answer(asked, Some(name));
+	}
+	let linked = "Look![](a-1.png)![](a-2.png)![](a-3.png)";
+	frames_until(&mut app, "the three links", |app| {
+		text(app, block).as_deref().map(str::trim_end) == Some(linked)
+	});
+	let widths: Vec<u32> = hub.images().iter().map(|(_, width)| *width).collect();
+	assert_eq!(widths, [900, 9, 10]);
+	assert_eq!(errors_shown(&app), 0);
+}
+
+/// A dropped link fails the image on its way and the one waiting: an error
+/// message, and no link once it is back, even for an answer that still comes.
+/// The next paste works.
+#[cfg(desktop)]
+#[test]
+fn a_dropped_link_fails_every_pasted_image_and_the_next_paste_works() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, _) = note_with_caret(&mut app);
+	let hub = PlayedHub::replacing(&mut app);
+	assert!(paste_image(&mut app, clipboard_image(8, false)));
+	assert!(paste_image(&mut app, clipboard_image(9, false)));
+	let asked = hub.image(&mut app, 1);
+
+	// Back before the window looks: a request sent again would go through.
+	crate::daemon::client::drop_link(&hub.link);
+	crate::daemon::client::restore_link(&hub.link);
+	hub.answer(asked, Some("a-1.png"));
+	frames_until(&mut app, "the error message", |app| errors_shown(app) == 1);
+	settle(&mut app);
+	assert_eq!(text(&app, block).as_deref().map(str::trim_end), Some("Look"));
+	assert_eq!(hub.images().len(), 1, "the one waiting is not sent");
+
+	// Pasted during an outage: refused at once.
+	crate::daemon::client::drop_link(&hub.link);
+	frame(&mut app);
+	clear_toasts(&mut app);
+	assert!(paste_image(&mut app, clipboard_image(9, false)));
+	assert_eq!(errors_shown(&app), 1);
+	crate::daemon::client::restore_link(&hub.link);
+	settle(&mut app);
+	assert_eq!(hub.images().len(), 1);
+
+	assert!(paste_image(&mut app, clipboard_image(10, false)));
+	let asked = hub.image(&mut app, 2);
+	hub.answer(asked, Some("a-2.png"));
+	frames_until(&mut app, "the next image's link", |app| {
+		text(app, block).as_deref().map(str::trim_end) == Some("Look![](a-2.png)")
+	});
+}
+
+/// An image the hub cannot keep fails alone: the one waiting behind it goes.
+#[cfg(desktop)]
+#[test]
+fn an_image_that_fails_lets_the_next_one_go() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, _) = note_with_caret(&mut app);
+	let hub = PlayedHub::replacing(&mut app);
+	// The first is over the size limit, the second fails at the hub.
+	assert!(paste_image(&mut app, clipboard_image(2400, true)));
+	assert!(paste_image(&mut app, clipboard_image(8, false)));
+	assert!(paste_image(&mut app, clipboard_image(9, false)));
+	let asked = hub.image(&mut app, 1);
+	assert_eq!(errors_shown(&app), 1);
+	clear_toasts(&mut app);
+	hub.answer(asked, None);
+	let asked = hub.image(&mut app, 2);
+	assert_eq!(errors_shown(&app), 1);
+	hub.answer(asked, Some("a-1.png"));
+	frames_until(&mut app, "the last image's link", |app| {
+		text(app, block).as_deref().map(str::trim_end) == Some("Look![](a-1.png)")
+	});
+}
+
+/// An image still waiting when Save As starts is not sent, and says so.
+#[cfg(desktop)]
+#[test]
+fn an_image_waiting_when_save_as_starts_is_not_sent() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, _) = note_with_caret(&mut app);
+	let hub = PlayedHub::replacing(&mut app);
+	assert!(paste_image(&mut app, clipboard_image(8, false)));
+	assert!(paste_image(&mut app, clipboard_image(9, false)));
+	let asked = hub.image(&mut app, 1);
+	let to = DialogResult::Save(Some(dir.path().join("kept.md")));
+	answer(&mut app, Ask::SaveAs(block), &to);
+	hub.answer(asked, Some("a-1.png"));
+	frames_until(&mut app, "the error message", |app| errors_shown(app) == 1);
+	settle(&mut app);
+	assert_eq!(hub.images().len(), 1);
+	assert_eq!(text(&app, block).as_deref().map(str::trim_end), Some("Look"));
+}
+
+/// The image goes in where the caret is when the answer comes, and text
+/// selected by then stays.
+#[cfg(desktop)]
+#[test]
+fn an_image_goes_in_at_the_caret_of_the_moment_and_replaces_nothing() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, _) = note_with_caret(&mut app);
+	let hub = PlayedHub::replacing(&mut app);
+	assert!(paste_image(&mut app, clipboard_image(8, false)));
+	let asked = hub.image(&mut app, 1);
+	for _ in 0..2 {
+		let left = stencil_ui::EditCommand::MoveLeft { extend: true };
+		app.ui.handle_input(stencil_ui::InputEvent::Command(left));
+		deliver(&mut app);
+	}
+	hub.answer(asked, Some("a-1.png"));
+	frames_until(&mut app, "the link", |app| {
+		text(app, block).is_some_and(|text| text.contains("a-1.png"))
+	});
+	assert_eq!(text(&app, block).as_deref().map(str::trim_end), Some("Lo![](a-1.png)ok"));
+}
+
+/// A note closed before the answer gets no link and no other block does; its
+/// images still waiting are not sent, and another note's are.
+#[cfg(desktop)]
+#[test]
+fn a_note_closed_before_the_answer_gets_no_image() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, file) = window_on(&hub, dir.path());
+	let (other, _) = note_with_caret(&mut app);
+	let (block, _) = note_with_caret(&mut app);
+	let hub = PlayedHub::replacing(&mut app);
+	assert!(paste_image(&mut app, clipboard_image(8, false)));
+	assert!(paste_image(&mut app, clipboard_image(9, false)));
+	let asked = hub.image(&mut app, 1);
+	assert!(close_pane(&mut app, block));
+	editor_host::paste_image_with(&mut app, other, clipboard_image(10, false));
+	hub.answer(asked, Some("a-1.png"));
+
+	let asked = hub.image(&mut app, 2);
+	assert_eq!(hub.images()[1].1, 10, "the closed note's second image is not sent");
+	assert_eq!(text(&app, other).as_deref().map(str::trim_end), Some("Look"));
+	assert_eq!(text(&app, file).as_deref().map(str::trim_end), Some(""));
+	assert_eq!(errors_shown(&app), 0);
+	hub.answer(asked, Some("b-1.png"));
+	frames_until(&mut app, "the other note's link", |app| {
+		text(app, other).as_deref().map(str::trim_end) == Some("Look![](b-1.png)")
+	});
+}
+
+/// Counts the PNG encodings of the thread it is the subscriber of.
+#[cfg(desktop)]
+struct EncodingsHere(Arc<AtomicU64>);
+
+#[cfg(desktop)]
+impl tracing::Subscriber for EncodingsHere {
+	fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+		metadata.is_span() && metadata.name() == "encode_png"
+	}
+
+	fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+		self.0.fetch_add(1, Ordering::Relaxed);
+		tracing::span::Id::from_u64(1)
+	}
+
+	fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+	fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+	fn event(&self, _: &tracing::Event<'_>) {}
+
+	fn enter(&self, _: &tracing::span::Id) {}
+
+	fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A pasted image is encoded on another thread than the window's.
+#[cfg(desktop)]
+#[test]
+fn a_pasted_image_is_encoded_off_the_windows_thread() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	note_with_caret(&mut app);
+	let hub = PlayedHub::replacing(&mut app);
+	let here = Arc::new(AtomicU64::new(0));
+	tracing::subscriber::with_default(EncodingsHere(Arc::clone(&here)), || {
+		assert!(paste_image(&mut app, clipboard_image(8, false)));
+		hub.image(&mut app, 1);
+		assert_eq!(here.load(Ordering::Relaxed), 0);
+		// An encoding on this thread would have been counted.
+		let dot = [stencil_color::Rgba8::new(0, 0, 0, 255)];
+		stencil_image::encode_png(1, 1, &dot, std::io::sink()).expect("a PNG");
+		assert_eq!(here.load(Ordering::Relaxed), 1);
+	});
 }
 
 /// A note showing its Markdown source, or one this window may not change,
@@ -2017,9 +2307,7 @@ fn a_note_in_source_or_read_only_refuses_a_pasted_image() {
 	app.render();
 	refuses(&mut app);
 
-	for toast in app.ui.query_all_in(app.ui.body(), ".toast").unwrap() {
-		app.ui.remove(toast);
-	}
+	clear_toasts(&mut app);
 	app.session.set_file_mode(block, Mode::Rendered);
 	app.render();
 	let doc = app.files.doc_of_block(block).expect("its document");

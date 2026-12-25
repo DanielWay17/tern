@@ -326,7 +326,8 @@ pub enum FileEvent {
 		/// Diagnostics with UTF-8 byte ranges.
 		diagnostics: Vec<LspDiagnostic>,
 	},
-	/// A disconnected host's reported server states are no longer current.
+	/// A disconnected host's reported server states are no longer current, and
+	/// what the window still meant to send it is not sent.
 	LspDisconnected {
 		/// The host whose link went away.
 		host: HostId,

@@ -729,6 +729,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				app.files.lsp.forget_doc(doc.id);
 				doc.save_as_lost();
 			}
+			note_images_lost(app, host);
 			true
 		},
 		FileEvent::LspStatus { doc, server, language, workspace, status, capabilities } => {

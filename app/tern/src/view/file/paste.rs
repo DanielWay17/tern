@@ -152,63 +152,158 @@ fn note_png(image: &stencil_window::Image) -> std::io::Result<Vec<u8>> {
 	Ok(png)
 }
 
-/// Sends pasted `image`, encoded off the window's thread, to the hub keeping
-/// `note`, which block `id` shows; [`note_image_saved`] hears whether it is
-/// there to link to.
+/// A pasted image on its way into a note ([`save_with_note`]).
+#[cfg_attr(not(native), allow(dead_code, reason = "only native clients paste images"))]
+pub(super) struct NoteImage {
+	/// Tells it from the others.
+	key:              u64,
+	/// The block it was pasted into.
+	block:            u64,
+	/// The note that block showed.
+	note:             FileRef,
+	/// How far it is.
+	pub(super) stage: NoteImageStage,
+}
+
+/// How far a [`NoteImage`] is.
+#[cfg_attr(not(native), allow(dead_code, reason = "only native clients paste images"))]
+pub(super) enum NoteImageStage {
+	/// Being encoded.
+	Encoding,
+	/// A PNG waiting for the host's images pasted before it.
+	Ready(bytes::Bytes),
+	/// Sent to the note's hub, which answers this ticket.
+	Sent(u64),
+}
+
+/// Has the hub keeping `note`, which block `id` shows, keep pasted `image`
+/// too, encoded off the window's thread; [`note_image_saved`] hears whether
+/// it is there to link to.
+///
+/// A host is sent one image at a time, in the order pasted: several large
+/// ones waiting would pass the budget at which its link closes.
 #[cfg(native)]
 pub(super) fn save_with_note(app: &mut Tern, id: u64, note: FileRef, image: stencil_window::Image) {
+	/// Tells pasted images apart.
+	static NEXT: AtomicU64 = AtomicU64::new(0);
+	// Encoded only once the link is back, it would go in unexpectedly.
+	if !app.files.client.reaches(note.host) {
+		note_image_failed(app);
+		return;
+	}
+	let key = NEXT.fetch_add(1, Ordering::Relaxed);
+	app.files
+		.note_images
+		.push(NoteImage { key, block: id, note, stage: NoteImageStage::Encoding });
 	worker_io(
 		app,
 		ReadOwner::Viewer(id),
 		move || note_png(&image),
-		move |app, png| match png {
-			// Closed meanwhile: nowhere to link it.
-			_ if app.session.pane(id).is_none() => {},
-			Ok(png) => {
-				let ticket = app.files.client.save_note_image(&note, png.into());
-				app.files.note_images.push((ticket, id, note));
-			},
-			Err(error) => {
-				tracing::warn!(id, %error, "pasted image not encoded for its note");
-				note_image_failed(app);
-			},
-		},
+		move |app, png| note_image_encoded(app, key, png),
 	);
 }
 
+/// Pasted image `key` is a PNG, or could not be made one.
+#[cfg(native)]
+fn note_image_encoded(app: &mut Tern, key: u64, png: std::io::Result<Vec<u8>>) {
+	// Its host's link dropped meanwhile: it failed already.
+	let Some(at) = app.files.note_images.iter().position(|i| i.key == key) else {
+		return;
+	};
+	let host = app.files.note_images[at].note.host;
+	match png {
+		Ok(png) => app.files.note_images[at].stage = NoteImageStage::Ready(png.into()),
+		Err(error) => {
+			let NoteImage { block, .. } = app.files.note_images.remove(at);
+			tracing::warn!(id = block, %error, "pasted image not encoded for its note");
+			note_image_failed_in(app, block);
+		},
+	}
+	send_note_image(app, host);
+}
+
+/// Sends `host` its next pasted image, unless one is on its way or still
+/// being encoded.
+fn send_note_image(app: &mut Tern, host: HostId) {
+	while let Some(at) = app
+		.files
+		.note_images
+		.iter()
+		.position(|i| i.note.host == host)
+	{
+		let NoteImage { block, note, stage, .. } = &app.files.note_images[at];
+		let NoteImageStage::Ready(png) = stage else {
+			return;
+		};
+		let (block, note, png) = (*block, note.clone(), png.clone());
+		if takes_images_of(app, block, &note) {
+			let ticket = app.files.client.save_note_image(&note, png);
+			app.files.note_images[at].stage = NoteImageStage::Sent(ticket);
+			return;
+		}
+		app.files.note_images.remove(at);
+		note_image_failed_in(app, block);
+	}
+}
+
+/// Whether block `id` still shows `note` and may link to an image kept with
+/// it: a Save As under way has read the text, so the new file would miss the
+/// image.
+fn takes_images_of(app: &Tern, id: u64, note: &FileRef) -> bool {
+	shown_note(app, id).as_ref() == Some(note)
+		&& app
+			.files
+			.doc_of_block(id)
+			.is_none_or(|d| d.save_as != SaveAs::Pending)
+}
+
+/// Says the image pasted into block `id` did not go in, unless the block
+/// closed: then there is nowhere to miss it.
+fn note_image_failed_in(app: &mut Tern, id: u64) {
+	if app.session.pane(id).is_some() {
+		note_image_failed(app);
+	}
+}
+
 /// The hub answered [`save_with_note`]'s `ticket`: links the image it kept
-/// as `name` at the note's caret, or says it could not. Returns whether
-/// `ticket` was such an image.
+/// as `name` at the note's caret, or says it could not, and sends the host's
+/// next one. Returns whether `ticket` was such an image.
 pub(super) fn note_image_saved(app: &mut Tern, ticket: u64, name: Option<&str>) -> bool {
 	let Some(at) = app
 		.files
 		.note_images
 		.iter()
-		.position(|(t, ..)| *t == ticket)
+		.position(|i| matches!(i.stage, NoteImageStage::Sent(t) if t == ticket))
 	else {
 		return false;
 	};
-	let (_, id, note) = app.files.note_images.swap_remove(at);
-	// Closed meanwhile: nowhere to link it.
-	if app.session.pane(id).is_none() {
-		return true;
-	}
-	// The block may show another file, or the note's source, by now; a Save
-	// As under way has read the text, so the new file would miss the image.
-	let saving_as = app
-		.files
-		.doc_of_block(id)
-		.is_some_and(|d| d.save_as == SaveAs::Pending);
+	let NoteImage { block, note, .. } = app.files.note_images.remove(at);
+	// The block may show another file, or the note's source, by now.
 	let linked = name.is_some_and(|name| {
-		!saving_as
-			&& shown_note(app, id).as_ref() == Some(&note)
-			&& rendered(app, id)
-			&& super::editor_host::insert_image(app, id, name)
+		takes_images_of(app, block, &note)
+			&& rendered(app, block)
+			&& super::editor_host::insert_note_image(app, block, name)
 	});
 	if !linked {
+		note_image_failed_in(app, block);
+	}
+	send_note_image(app, note.host);
+	true
+}
+
+/// `host`'s link dropped: every image pasted into its notes and not linked
+/// yet fails, so none goes in unexpectedly once the link is back.
+pub(super) fn note_images_lost(app: &mut Tern, host: HostId) {
+	let (lost, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut app.files.note_images)
+		.into_iter()
+		.partition(|i| i.note.host == host);
+	app.files.note_images = kept;
+	if !lost.is_empty() {
+		tracing::warn!(host, images = lost.len(), "pasted images lost with their host's link");
+	}
+	if lost.iter().any(|i| app.session.pane(i.block).is_some()) {
 		note_image_failed(app);
 	}
-	true
 }
 
 /// How a document in folder `dir` links to `path`: relative to `dir`

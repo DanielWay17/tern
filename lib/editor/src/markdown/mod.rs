@@ -83,7 +83,10 @@ use stencil_markdown::{
 	anchor::{self, Slugger},
 	edit::{
 		Attrs, Editor, EditorEvent, Image, MarkType, Node, NodeType, Output,
-		Selection as TreeSelection, commands::blocks, rules::MathInput, view::input as view_input,
+		Selection as TreeSelection,
+		commands::{Cx, blocks},
+		rules::MathInput,
+		view::input as view_input,
 	},
 };
 use stencil_markdown_view::Hooks;
@@ -1047,12 +1050,33 @@ impl MarkdownEditor {
 		doc: &mut Document,
 		path: &str,
 	) -> Vec<Transaction> {
+		self.run_edit(ui, doc, blocks::set_image(untitled(path)))
+	}
+
+	/// [`Self::insert_image`] at the caret (a selection's head), keeping what
+	/// is selected: for an image that comes after the user went on editing.
+	pub fn insert_image_at_caret(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &mut Document,
+		path: &str,
+	) -> Vec<Transaction> {
+		self.run_edit(ui, doc, blocks::insert_image_at_head(untitled(path)))
+	}
+
+	/// Runs `cmd` for the host: the transactions it applied to `doc`, in
+	/// order.
+	fn run_edit(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &mut Document,
+		cmd: impl Fn(&mut Cx<'_>) -> bool,
+	) -> Vec<Transaction> {
 		self.show(ui, doc);
-		let image = Image { src: path.to_owned(), alt: String::new(), title: None, tag: None };
 		let hooks = hooks(ui, self.root);
 		if self
 			.editor
-			.run(ui, blocks::set_image(image), &mut self.kit.views(&hooks))
+			.run(ui, cmd, &mut self.kit.views(&hooks))
 			.is_none()
 		{
 			return Vec::new();
@@ -1269,6 +1293,11 @@ impl MarkdownEditor {
 		self.epoch = ui.now;
 		self.dirty = true;
 	}
+}
+
+/// An image of `path` without alternative text or title.
+fn untitled(path: &str) -> Image {
+	Image { src: path.to_owned(), alt: String::new(), title: None, tag: None }
 }
 
 /// The edits (old range, new length) that took the text from a view's
