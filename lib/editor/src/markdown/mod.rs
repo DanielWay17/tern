@@ -68,6 +68,7 @@ mod wraps;
 
 use std::{borrow::Cow, cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
+pub use chrome::clipboard::is_image;
 pub(crate) use chrome::clipboard::{menu_command, menu_copy_markdown, menu_diagram};
 pub use find::find_chord;
 pub(crate) use input::{Did, report};

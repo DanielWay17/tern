@@ -1718,6 +1718,15 @@ fn frames_until(app: &mut Tern, what: &str, done: impl Fn(&Tern) -> bool) {
 	}
 }
 
+/// Runs frames until block `block`'s document is loaded.
+fn loaded_in(app: &mut Tern, block: u64) {
+	frames_until(app, "the document loading", |app| {
+		app.files
+			.doc_of_block(block)
+			.is_some_and(|d| d.load == Load::Ready)
+	});
+}
+
 /// A hub keeping its notes under `dir`, and their folder.
 fn notes_hub(dir: &Path) -> (Arc<crate::files::hub::Hub>, PathBuf) {
 	let journals = dir.join("buffers");
@@ -1729,11 +1738,7 @@ fn notes_hub(dir: &Path) -> (Arc<crate::files::hub::Hub>, PathBuf) {
 fn note_with_caret(app: &mut Tern) -> (u64, String) {
 	let block = app.session.new_note().expect("a note block");
 	app.render();
-	frames_until(app, "the note loading", |app| {
-		app.files
-			.doc_of_block(block)
-			.is_some_and(|d| d.load == Load::Ready)
-	});
+	loaded_in(app, block);
 	crate::view::stage::focus_grid(app);
 	app.ui
 		.handle_input(stencil_ui::InputEvent::Text("Look".into()));
@@ -2321,6 +2326,96 @@ fn a_note_in_source_or_read_only_refuses_a_pasted_image() {
 	assert!(pngs_in(&notes).is_empty());
 }
 
+/// Drops `files` of this machine on the middle of block `block`.
+fn drop_on(app: &mut Tern, block: u64, files: &[PathBuf]) {
+	use stencil_ui::{DragData, DragOps, DropOp, InputEvent};
+	frame(app);
+	let pane = app.stage.pane_root(block).expect("the block's view");
+	let stencil_math::Vec2 { x, y } = app.ui.rect(pane).raw().center();
+	let data = DragData { files: files.to_vec(), ..DragData::default() };
+	let (kinds, allowed, mods) = (data.kinds(), DragOps::ALL, Modifiers::default());
+	app.ui
+		.handle_input(InputEvent::DragEnter { x, y, kinds, allowed, mods });
+	deliver(app);
+	app.ui
+		.handle_input(InputEvent::Drop { x, y, data, op: DropOp::Copy });
+	deliver(app);
+}
+
+/// Images dropped on a note or a Markdown file of this machine show from
+/// where they are, in order, whatever their names hold; nothing is copied.
+#[cfg(unix)]
+#[test]
+fn dropped_images_show_from_where_they_are() {
+	for in_note in [true, false] {
+		let dir = tempfile::tempdir().expect("tmp");
+		let root = dunce::canonicalize(dir.path()).expect("canonical");
+		let (hub, notes) = notes_hub(&root);
+		let (mut app, file) = window_on(&hub, &root);
+		let pictures = root.join("pictures");
+		std::fs::create_dir(&pictures).expect("a folder");
+		let names = ["a#1?.png", "100%25 (b) [c].png"];
+		let files = names.map(|name| pictures.join(name));
+		for path in &files {
+			let pixels = [stencil_color::Rgba8::new(40, 120, 220, 255); 400];
+			let out = std::fs::File::create(path).expect("a file");
+			stencil_image::encode_png(20, 20, &pixels, out).expect("a PNG");
+		}
+		let (block, folder) = if in_note {
+			(note_with_caret(&mut app).0, pictures.display().to_string())
+		} else {
+			loaded_in(&mut app, file);
+			(file, String::from("pictures"))
+		};
+
+		drop_on(&mut app, block, &files);
+		let want = ["a#1?", "100%25 (b) [c]"].map(|alt| (alt.to_owned(), "drawn"));
+		frames_until(&mut app, "the dropped images", |app| images_shown(app) == want);
+		let links = stencil_markdown::targets(&text(&app, block).expect("its text"));
+		let named = ["a%231%3F.png", "100%2525 (b) [c].png"].map(|name| format!("{folder}/{name}"));
+		assert_eq!(links, named);
+		assert!(!notes.exists() || pngs_in(&notes).is_empty());
+		assert!(pngs_in(&root).is_empty());
+		assert_eq!(pngs_in(&pictures).len(), 2);
+		assert_eq!(errors_shown(&app), 0);
+	}
+}
+
+/// A note on another host takes no image of this machine, nor what is dropped
+/// with it, and says so; other files, and images dropped on a Markdown file
+/// there, become links as before.
+#[test]
+fn a_note_on_another_host_refuses_dropped_images() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, notes) = notes_hub(dir.path());
+	let (mut app, file) = window_on(&hub, dir.path());
+	let (note, _) = note_with_caret(&mut app);
+	loaded_in(&mut app, file);
+	let host = app.session.stage_host("me@devbox").expect("a host");
+	for block in [note, file] {
+		app.session
+			.pane_mut(block)
+			.and_then(Pane::file_mut)
+			.expect("a file block")
+			.file
+			.host = host;
+	}
+	let (image, paper) = (PathBuf::from("/shots/a.png"), PathBuf::from("/shots/paper.pdf"));
+
+	drop_on(&mut app, note, &[paper.clone(), image.clone()]);
+	assert_eq!(errors_shown(&app), 1);
+	assert_eq!(text(&app, note).as_deref().map(str::trim_end), Some("Look"));
+	assert!(pngs_in(&notes).is_empty());
+
+	clear_toasts(&mut app);
+	drop_on(&mut app, note, &[paper]);
+	drop_on(&mut app, file, &[image]);
+	assert_eq!(errors_shown(&app), 0);
+	let links = |block| stencil_markdown::targets(&text(&app, block).expect("its text"));
+	assert_eq!(links(note), ["/shots/paper.pdf"]);
+	assert_eq!(links(file), ["/shots/a.png"]);
+}
+
 /// A Markdown file's pasted image is saved beside it and linked; its source
 /// view takes none and says nothing.
 #[test]
@@ -2328,11 +2423,7 @@ fn an_image_pasted_into_a_markdown_file_is_saved_beside_it() {
 	let dir = tempfile::tempdir().expect("tmp");
 	let (hub, notes) = notes_hub(dir.path());
 	let (mut app, block) = window_on(&hub, dir.path());
-	frames_until(&mut app, "the file loading", |app| {
-		app.files
-			.doc_of_block(block)
-			.is_some_and(|d| d.load == Load::Ready)
-	});
+	loaded_in(&mut app, block);
 	crate::view::stage::focus_grid(&mut app);
 	assert!(paste_markdown_image(&mut app, clipboard_image(8, false)));
 	deliver(&mut app);

@@ -15,11 +15,12 @@ versions (`src/changelog.rs`).
 
 ### Added
 
-- **Images in notes**: paste a screenshot into a note, on this computer or a remote host; it stays with the note, and Save As copies it beside the new file
+- **Images in notes**: paste a screenshot into a note on any host, or drop image files on a note on this computer to show the originals
 
 ### Fixed
 
 - A note whose Save As failed showed the new file anyway, and its latest text could stay unsaved
+- Files dropped on a Markdown file had broken links when their name held `#`, `?` or `%`
 
 ## 1.0.4
 

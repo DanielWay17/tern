@@ -16,12 +16,15 @@
 //!   Mermaid Source ([`menu_command`], [`menu_diagram`]).
 //! - **Drops** of files, URLs and text land at the drop point, each item its
 //!   own block: images as image nodes and other files as links (to the host's
-//!   [`EditorPolicy::link_path`]), URLs as autolinks, text as Markdown (plain
-//!   text when dropped inside code). A line between the blocks
-//!   (`div.mde-drop-line`, a caret inside code) shows where while the drag is
-//!   over the document.
+//!   [`EditorPolicy::link_path`], if its [`EditorPolicy::take_files`] takes
+//!   them), URLs as autolinks, text as Markdown (plain text when dropped inside
+//!   code). A line between the blocks (`div.mde-drop-line`, a caret inside
+//!   code) shows where while the drag is over the document.
 
-use std::{fmt::Write as _, path::Path};
+use std::{
+	fmt::Write as _,
+	path::{Path, PathBuf},
+};
 
 use stencil_code::Document;
 use stencil_filetype::FileType;
@@ -358,6 +361,9 @@ pub(in crate::markdown) fn drop(ui: &mut UiDoc, root: NodeId, ev: &mut Event) {
 			out.push(Did::Refused);
 			return true;
 		}
+		if !takes_files(ui, root, &data.files) {
+			return true;
+		}
 		land(ed, ui, doc, x, y, &dropped, &mut out);
 		true
 	});
@@ -365,6 +371,14 @@ pub(in crate::markdown) fn drop(ui: &mut UiDoc, root: NodeId, ev: &mut Event) {
 		ev.prevent();
 	}
 	report(ui, root, out);
+}
+
+/// Whether `root`'s host takes dropped `files` ([`EditorPolicy::take_files`]).
+fn takes_files(ui: &mut UiDoc, root: NodeId, files: &[PathBuf]) -> bool {
+	let take = ui
+		.context::<EditorPolicy>(root)
+		.and_then(|p| p.take_files.clone());
+	files.is_empty() || take.is_none_or(|take| take(ui, root, files))
 }
 
 /// What `data` brings into `root`: a block per file (an image of an
@@ -406,19 +420,36 @@ fn dropped(ui: &UiDoc, root: NodeId, data: &DragData) -> Option<Dropped> {
 		.map(|t| Dropped::Text(t.replace("\r\n", "\n")))
 }
 
-/// Whether `path` names an image a drop shows as one.
-fn is_image(path: &Path) -> bool {
+/// Whether `path` names, by its extension, an image a drop shows as one.
+pub fn is_image(path: &Path) -> bool {
 	FileType::from_path(path)
 		.is_some_and(|kind| stencil_image::is_picture_type(kind.unwrapped().unwrap_or(kind)))
 }
 
-/// A link destination as written: bare when it has no spaces, parentheses
-/// or angle brackets, else in `<>`.
-fn destination_of(url: &str) -> String {
-	if url.contains([' ', '(', ')', '<', '>']) {
-		format!("<{}>", url.replace('<', "%3C").replace('>', "%3E"))
+/// A link destination naming the file at `path`: what a URL or Markdown would
+/// read as more than its name escaped, in `<>` when it has spaces, parentheses
+/// or angle brackets.
+fn destination_of(path: &str) -> String {
+	let mut out = String::with_capacity(path.len() + 2);
+	let mut chars = path.chars().peekable();
+	while let Some(c) = chars.next() {
+		match c {
+			'%' => out.push_str("%25"),
+			'#' => out.push_str("%23"),
+			'?' => out.push_str("%3F"),
+			'<' => out.push_str("%3C"),
+			'>' => out.push_str("%3E"),
+			// `&copy;` would be an entity.
+			'&' => out.push_str(r"\&"),
+			// Before punctuation it would escape that: `C:\[1].png`.
+			'\\' if chars.peek().is_some_and(char::is_ascii_punctuation) => out.push_str(r"\\"),
+			_ => out.push(c),
+		}
+	}
+	if path.contains([' ', '(', ')', '<', '>']) {
+		format!("<{out}>")
 	} else {
-		url.to_owned()
+		out
 	}
 }
 

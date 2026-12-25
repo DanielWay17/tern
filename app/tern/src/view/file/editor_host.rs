@@ -5,7 +5,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, sync::Arc};
 
 use stencil_editor::{
 	EditorAction, EditorData, EditorPolicy, FileView, VideoFocus, VideoHandle, VideoView,
-	markdown::MarkdownEditor,
+	markdown::{MarkdownEditor, is_image},
 };
 
 use super::*;
@@ -36,6 +36,11 @@ impl EditorData for SharedEditorSource {
 /// Synced base directory on a file view's root for [`EditorPolicy::link_path`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FileLinkBase(pub(super) Option<PathBuf>);
+
+/// Whether a file view shows a note on another host, which can link to no image
+/// on this machine; on its root for [`EditorPolicy::take_files`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RemoteNote(pub(super) bool);
 
 /// Temporarily holds a pasted image on the file view's root across
 /// `handle_input(InputEvent::Paste)` so [`EditorPolicy::paste_image`] can claim
@@ -120,6 +125,23 @@ pub(in crate::view) fn policy(app: &Tern, id: u64) -> EditorPolicy {
 				paste_image_with(app, id, image);
 			});
 			true
+		})),
+		take_files: Some(Rc::new(|doc, root, files| {
+			let remote_note = doc
+				.context::<RemoteNote>(root)
+				.is_some_and(|remote| remote.0);
+			let refused = remote_note && files.iter().any(|path| is_image(path));
+			if refused {
+				stencil_kit::toast_level(
+					doc,
+					stencil_kit::ToastLevel::Error,
+					&stencil_i18n::tr!(
+						"files_carly.file_editor_host.images_here_can_t_show_in_a_note_there"
+					),
+					"",
+				);
+			}
+			!refused
 		})),
 		link_path: Some(Rc::new(|doc, root, path| {
 			let base = doc.context::<FileLinkBase>(root)?;
