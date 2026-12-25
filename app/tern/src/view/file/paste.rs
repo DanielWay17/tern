@@ -90,7 +90,7 @@ pub(super) fn shown_note(app: &Tern, id: u64) -> Option<FileRef> {
 }
 
 /// Whether file block `id` shows its rendered view.
-fn rendered(app: &Tern, id: u64) -> bool {
+pub(super) fn rendered(app: &Tern, id: u64) -> bool {
 	file_handle(app, id)
 		.and_then(|handle| handle.view(&app.ui))
 		.is_some_and(|view| view.mode() == Mode::Rendered)

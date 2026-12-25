@@ -2342,6 +2342,15 @@ fn drop_on(app: &mut Tern, block: u64, files: &[PathBuf]) {
 	deliver(app);
 }
 
+/// Writes a small PNG at each of `files`.
+fn write_pngs(files: &[PathBuf]) {
+	for path in files {
+		let pixels = [stencil_color::Rgba8::new(40, 120, 220, 255); 400];
+		let out = std::fs::File::create(path).expect("a file");
+		stencil_image::encode_png(20, 20, &pixels, out).expect("a PNG");
+	}
+}
+
 /// Images dropped on a note or a Markdown file of this machine show from
 /// where they are, in order, whatever their names hold; nothing is copied.
 #[cfg(unix)]
@@ -2356,11 +2365,7 @@ fn dropped_images_show_from_where_they_are() {
 		std::fs::create_dir(&pictures).expect("a folder");
 		let names = ["a#1?.png", "100%25 (b) [c].png"];
 		let files = names.map(|name| pictures.join(name));
-		for path in &files {
-			let pixels = [stencil_color::Rgba8::new(40, 120, 220, 255); 400];
-			let out = std::fs::File::create(path).expect("a file");
-			stencil_image::encode_png(20, 20, &pixels, out).expect("a PNG");
-		}
+		write_pngs(&files);
 		let (block, folder) = if in_note {
 			(note_with_caret(&mut app).0, pictures.display().to_string())
 		} else {
@@ -2414,6 +2419,172 @@ fn a_note_on_another_host_refuses_dropped_images() {
 	let links = |block| stencil_markdown::targets(&text(&app, block).expect("its text"));
 	assert_eq!(links(note), ["/shots/paper.pdf"]);
 	assert_eq!(links(file), ["/shots/a.png"]);
+}
+
+/// Types ` /image` at the caret, which opens the slash menu on **Image**.
+fn type_slash_image(app: &mut Tern) {
+	for text in [" ", "/image"] {
+		app.ui
+			.handle_input(stencil_ui::InputEvent::Text(text.into()));
+		deliver(app);
+	}
+	frame(app);
+}
+
+/// Presses Enter, which chooses the slash menu's entry.
+fn press_enter(app: &mut Tern) {
+	app.ui.handle_input(stencil_ui::InputEvent::KeyDown {
+		key:      stencil_ui::Key::Enter,
+		mods:     Modifiers::default(),
+		repeat:   false,
+		physical: Default::default(),
+	});
+	deliver(app);
+}
+
+/// Answers the one open dialog with `files` (none: Cancel).
+fn pick(app: &mut Tern, files: &[PathBuf]) {
+	let [id] = app.system.dialogs().collect::<Vec<_>>()[..] else {
+		panic!("one file dialog");
+	};
+	let picked = DialogResult::Open { files: files.to_vec(), blobs: Vec::new() };
+	stencil_window::system::answer_dialog(app, id, picked);
+	deliver(app);
+}
+
+/// The slash menu's Image links each picked file at the caret, by full path in
+/// a note and relative to a Markdown file; Cancel changes nothing.
+#[cfg(unix)]
+#[test]
+fn images_picked_from_the_slash_menu_are_linked_at_the_caret() {
+	for in_note in [true, false] {
+		let dir = tempfile::tempdir().expect("tmp");
+		let root = dunce::canonicalize(dir.path()).expect("canonical");
+		let (hub, notes) = notes_hub(&root);
+		let (mut app, file) = window_on(&hub, &root);
+		let pictures = root.join("pictures");
+		std::fs::create_dir(&pictures).expect("a folder");
+		let files = ["a#1.png", "b.png"].map(|name| pictures.join(name));
+		write_pngs(&files);
+		let (block, folder) = if in_note {
+			(note_with_caret(&mut app).0, pictures.display().to_string())
+		} else {
+			loaded_in(&mut app, file);
+			crate::view::stage::focus_grid(&mut app);
+			app.ui
+				.handle_input(stencil_ui::InputEvent::Text("Look".into()));
+			deliver(&mut app);
+			(file, String::from("pictures"))
+		};
+
+		type_slash_image(&mut app);
+		press_enter(&mut app);
+		pick(&mut app, &files);
+		let want = ["a#1", "b"].map(|alt| (alt.to_owned(), "drawn"));
+		frames_until(&mut app, "the picked images", |app| images_shown(app) == want);
+		let linked = format!("Look ![a#1]({folder}/a%231.png)![b]({folder}/b.png)");
+		assert_eq!(text(&app, block).as_deref().map(str::trim_end), Some(linked.as_str()));
+		assert!(!notes.exists() || pngs_in(&notes).is_empty());
+
+		type_slash_image(&mut app);
+		press_enter(&mut app);
+		let state = |app: &Tern| {
+			let doc = app.files.doc_of_block(block).and_then(|d| d.text.clone());
+			(text(app, block), doc.expect("its document").borrow().version)
+		};
+		let before = state(&app);
+		pick(&mut app, &[]);
+		assert_eq!(state(&app), before);
+		assert_eq!(errors_shown(&app), 0);
+	}
+}
+
+/// On another host no dialog opens, in a note or a Markdown file: an error
+/// message shows and nothing is linked.
+#[test]
+fn a_file_on_another_host_opens_no_image_dialog() {
+	for in_note in [true, false] {
+		let dir = tempfile::tempdir().expect("tmp");
+		let (hub, _) = notes_hub(dir.path());
+		let (mut app, file) = window_on(&hub, dir.path());
+		let block = if in_note {
+			note_with_caret(&mut app).0
+		} else {
+			loaded_in(&mut app, file);
+			crate::view::stage::focus_grid(&mut app);
+			file
+		};
+		type_slash_image(&mut app);
+		let host = app.session.stage_host("me@devbox").expect("a host");
+		app.session
+			.pane_mut(block)
+			.and_then(Pane::file_mut)
+			.expect("a file block")
+			.file
+			.host = host;
+		press_enter(&mut app);
+		assert_eq!(app.system.dialogs().count(), 0);
+		assert_eq!(errors_shown(&app), 1);
+		assert!(!text(&app, block).expect("its text").contains("!["));
+	}
+}
+
+/// A note closed while the dialog is open takes no link, and says nothing.
+#[test]
+fn a_note_closed_while_images_are_picked_gets_no_link() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, id) = note_with_caret(&mut app);
+	type_slash_image(&mut app);
+	press_enter(&mut app);
+	assert!(close_pane(&mut app, block));
+	pick(&mut app, &[dir.path().join("a.png")]);
+	frame(&mut app);
+	assert_eq!(errors_shown(&app), 0);
+	reopen_last_note(&mut app);
+	let shown = app.session.blocks_showing(&FileRef::note(LOCAL, &id));
+	let [again] = shown[..] else {
+		panic!("the note in one block");
+	};
+	loaded_in(&mut app, again);
+	let text = text(&app, again).expect("its text");
+	assert!(text.starts_with("Look") && !text.contains("a.png"), "{text:?}");
+}
+
+/// A note switched to its source while the dialog is open takes no link, and
+/// says so.
+#[test]
+fn a_note_in_source_gets_no_picked_image() {
+	let dir = tempfile::tempdir().expect("tmp");
+	let (hub, _) = notes_hub(dir.path());
+	let (mut app, _) = window_on(&hub, dir.path());
+	let (block, _) = note_with_caret(&mut app);
+	type_slash_image(&mut app);
+	press_enter(&mut app);
+	editor_host::mode(&mut app, block, Mode::Source);
+	frame(&mut app);
+	let before = text(&app, block);
+	pick(&mut app, &[dir.path().join("a.png")]);
+	assert_eq!(errors_shown(&app), 1);
+	assert_eq!(text(&app, block), before);
+}
+
+/// The dialog takes several files, of types a link shows as an image.
+#[test]
+fn the_image_dialog_offers_the_types_tern_shows() {
+	let dialog = crate::view::canvas::image_dialog();
+	assert!(dialog.multiple);
+	let [images] = &dialog.filters[..] else {
+		panic!("one kind of file");
+	};
+	for ext in &images.extensions {
+		let name = format!("a.{ext}");
+		assert!(stencil_editor::markdown::is_image(Path::new(&name)), "{name}");
+	}
+	for ext in ["png", "jpg", "svg"] {
+		assert!(images.extensions.iter().any(|e| e == ext), "{ext}");
+	}
 }
 
 /// A Markdown file's pasted image is saved beside it and linked; its source

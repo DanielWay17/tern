@@ -229,7 +229,9 @@ pub struct EditorPolicy {
 	pub markdown_keys:      fn(&stencil_ui::Document, crate::markdown::keys::Chord) -> String,
 	/// Pastes a clipboard image into rendered Markdown (`false` when none).
 	pub paste_image:        Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId) -> bool>>,
-	/// Offers a file picker for an image in rendered Markdown.
+	/// Offers a file picker for images in rendered Markdown, answered with
+	/// [`insert_files_at_caret`](crate::markdown::MarkdownEditor::insert_files_at_caret)
+	/// (`false` when there is none: an image whose path the user types goes in).
 	pub pick_image:         Option<Rc<dyn Fn(&mut stencil_ui::Document, NodeId) -> bool>>,
 	/// Whether dropped files may be linked in rendered Markdown, asked before
 	/// anything goes in. A host that answers `false` says why itself: nothing of

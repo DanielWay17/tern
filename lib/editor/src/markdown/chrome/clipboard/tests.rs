@@ -322,6 +322,18 @@ fn dropped_files_and_urls_land_after_the_block_each_its_own() {
 }
 
 #[test]
+fn picked_files_are_linked_in_the_line_at_the_caret_keeping_the_selection() {
+	let text = "Look: here\n";
+	let mut app = app(text);
+	select(&mut app, "Look: ".len(), "Look: here".len());
+	let files = ["/docs/notes.pdf", "/docs/img/cat photo.png"].map(PathBuf::from);
+	let txs = app.with(|md, ui, doc| md.insert_files_at_caret(ui, doc, &files));
+	assert_eq!(txs.len(), 1, "one change for the host to forward");
+	assert_eq!(app.text(), "Look: here[notes](notes.pdf)![cat photo](<img/cat photo.png>)\n");
+	assert_eq!(app.head(), app.text().trim_end().len(), "the caret after the last one");
+}
+
+#[test]
 fn a_dropped_files_link_names_it_whatever_characters_its_name_holds() {
 	let mut app = app("Top\n");
 	let Vec2 { x, y } = point(&mut app, 1);

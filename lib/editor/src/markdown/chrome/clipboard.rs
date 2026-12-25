@@ -381,30 +381,57 @@ fn takes_files(ui: &mut UiDoc, root: NodeId, files: &[PathBuf]) -> bool {
 	files.is_empty() || take.is_none_or(|take| take(ui, root, files))
 }
 
-/// What `data` brings into `root`: a block per file (an image of an
-/// image file, a link to any other, both to [`EditorPolicy::link_path`])
-/// and per URL (an autolink); without either, its text. `None` when it
-/// brings nothing.
-fn dropped(ui: &UiDoc, root: NodeId, data: &DragData) -> Option<Dropped> {
-	let mut lines = Vec::new();
+/// The Markdown linking each of `files` from `root`'s document: an image of
+/// an image file, a link to any other, both to [`EditorPolicy::link_path`].
+fn file_links(ui: &UiDoc, root: NodeId, files: &[PathBuf]) -> Vec<String> {
 	let link_path = ui
 		.context::<EditorPolicy>(root)
 		.and_then(|p| p.link_path.clone());
-	for path in &data.files {
-		let link = link_path
-			.as_ref()
-			.and_then(|f| f(ui, root, path))
-			.unwrap_or_else(|| path.to_string_lossy().into_owned());
-		let name = path
-			.file_stem()
-			.map_or_default(|s| escape_label(&s.to_string_lossy()));
-		let dest = destination_of(&link);
-		lines.push(if is_image(path) {
-			format!("![{name}]({dest})")
-		} else {
-			format!("[{name}]({dest})")
+	files
+		.iter()
+		.map(|path| {
+			let link = link_path
+				.as_ref()
+				.and_then(|f| f(ui, root, path))
+				.unwrap_or_else(|| path.to_string_lossy().into_owned());
+			let name = path
+				.file_stem()
+				.map_or_default(|s| escape_label(&s.to_string_lossy()));
+			let dest = destination_of(&link);
+			if is_image(path) {
+				format!("![{name}]({dest})")
+			} else {
+				format!("[{name}]({dest})")
+			}
+		})
+		.collect()
+}
+
+/// Links `files` as a drop does ([`file_links`]), but in the line at the
+/// selection's head, one after the other, keeping what is selected.
+pub(in crate::markdown) fn link_files_at_head(
+	ui: &UiDoc,
+	root: NodeId,
+	files: &[PathBuf],
+) -> impl Fn(&mut Cx<'_>) -> bool + use<> {
+	// Each parsed alone: a `$` in two names would make math of what is between.
+	let links = file_links(ui, root, files)
+		.iter()
+		.fold(Fragment::empty(), |line, link| {
+			line.append(source::parse(link).doc.child(0).content())
 		});
+	let links = Content::Fragment(links);
+	move |cx| {
+		let at = InsertAt::Pos(cx.selection().head());
+		insert_content_at(at, links.clone(), InsertOptions::default())(cx)
 	}
+}
+
+/// What `data` brings into `root`: a block per file ([`file_links`]) and per
+/// URL (an autolink); without either, its text. `None` when it brings
+/// nothing.
+fn dropped(ui: &UiDoc, root: NodeId, data: &DragData) -> Option<Dropped> {
+	let mut lines = file_links(ui, root, &data.files);
 	for url in &data.urls {
 		if !url.contains(['<', '>', ' ', '\n']) {
 			lines.push(format!("<{url}>"));

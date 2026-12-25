@@ -15,7 +15,7 @@ versions (`src/changelog.rs`).
 
 ### Added
 
-- **Images in notes**: paste a screenshot into a note on any host, or drop image files on a note on this computer to show the originals
+- **Images in notes**: paste a screenshot into a note on any host; on this computer, drop image files on a note or pick them with `/` › Image, in Markdown files too
 
 ### Fixed
 

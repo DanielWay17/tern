@@ -126,20 +126,21 @@ pub(in crate::view) fn policy(app: &Tern, id: u64) -> EditorPolicy {
 			});
 			true
 		})),
+		pick_image: Some(Rc::new(move |doc, _| {
+			// A browser tab names no paths to link to.
+			if cfg!(wasm) {
+				return false;
+			}
+			crate::view::defer(doc, move |app| pick_images(app, id));
+			true
+		})),
 		take_files: Some(Rc::new(|doc, root, files| {
 			let remote_note = doc
 				.context::<RemoteNote>(root)
 				.is_some_and(|remote| remote.0);
 			let refused = remote_note && files.iter().any(|path| is_image(path));
 			if refused {
-				stencil_kit::toast_level(
-					doc,
-					stencil_kit::ToastLevel::Error,
-					&stencil_i18n::tr!(
-						"files_carly.file_editor_host.images_here_can_t_show_in_a_note_there"
-					),
-					"",
-				);
+				images_refused(doc);
 			}
 			!refused
 		})),
@@ -424,6 +425,63 @@ fn insert_image(app: &mut Tern, id: u64, name: &str) -> bool {
 /// the paste. Whether it went in.
 pub(super) fn insert_note_image(app: &mut Tern, id: u64, name: &str) -> bool {
 	insert_with(app, id, |ui, md, doc| md.insert_image_at_caret(ui, doc, name))
+}
+
+/// Says a file on another host can link to no image on this machine.
+fn images_refused(doc: &mut UiDocument) {
+	stencil_kit::toast_level(
+		doc,
+		stencil_kit::ToastLevel::Error,
+		&stencil_i18n::tr!("files_carly.file_editor_host.images_here_can_t_show_in_a_note_there"),
+		"",
+	);
+}
+
+/// Asks which images on this machine to link in file block `id`
+/// ([`link_picked`]); a file on another host says why it takes none.
+fn pick_images(app: &mut Tern, id: u64) {
+	let Some(block) = app.session.pane(id).and_then(Pane::file) else {
+		return;
+	};
+	if !crate::session::hosts::on_this_machine(block.file.host) {
+		images_refused(&mut app.ui);
+		return;
+	}
+	let Some(doc) = app.files.doc_of_block(id).map(|d| d.id) else {
+		return;
+	};
+	app.system.open_dialog_then(
+		crate::view::canvas::image_dialog(),
+		move |app: &mut Tern, result| {
+			// Both are empty when canceled; Android names no paths.
+			if let DialogResult::Open { files, blobs } = result
+				&& !(files.is_empty() && blobs.is_empty())
+			{
+				link_picked(app, id, doc, &files);
+			}
+		},
+	);
+}
+
+/// Links the picked `files` at the caret of file block `id`,
+/// if it still shows document `doc` rendered. Else an error message says they
+/// did not go in, unless the block closed: then there is nowhere to miss them.
+fn link_picked(app: &mut Tern, id: u64, doc: u64, files: &[PathBuf]) {
+	if app.session.pane(id).is_none() {
+		return;
+	}
+	let shown = app.files.doc_of_block(id).is_some_and(|d| d.id == doc) && rendered(app, id);
+	let linked = shown
+		&& !files.is_empty()
+		&& insert_with(app, id, |ui, md, doc| md.insert_files_at_caret(ui, doc, files));
+	if !linked {
+		stencil_kit::toast_level(
+			&mut app.ui,
+			stencil_kit::ToastLevel::Error,
+			&stencil_i18n::tr!("stage.lightbox.image_failed"),
+			"",
+		);
+	}
 }
 
 /// Runs `insert` on file block `id`'s Markdown view and forwards the changes

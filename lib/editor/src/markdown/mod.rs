@@ -66,7 +66,7 @@ mod overlay;
 mod tests;
 mod wraps;
 
-use std::{borrow::Cow, cell::RefCell, ops::Range, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, ops::Range, path::PathBuf, rc::Rc, sync::Arc};
 
 pub use chrome::clipboard::is_image;
 pub(crate) use chrome::clipboard::{menu_command, menu_copy_markdown, menu_diagram};
@@ -1042,9 +1042,9 @@ impl MarkdownEditor {
 	}
 
 	/// Inserts an image of `path` (relative to the document) at the
-	/// selection: the host's answer to a pasted or picked image
-	/// ([`EditorPolicy::paste_image`], [`EditorPolicy::pick_image`]). The
-	/// transactions applied to `doc`, in order, for the host to forward.
+	/// selection: the host's answer to a pasted image
+	/// ([`EditorPolicy::paste_image`]). The transactions applied to `doc`, in
+	/// order, for the host to forward.
 	pub fn insert_image(
 		&mut self,
 		ui: &mut stencil_ui::Document,
@@ -1063,6 +1063,20 @@ impl MarkdownEditor {
 		path: &str,
 	) -> Vec<Transaction> {
 		self.run_edit(ui, doc, blocks::insert_image_at_head(untitled(path)))
+	}
+
+	/// Links `files` at the caret (a selection's head), keeping what is
+	/// selected: the host's answer to picked images
+	/// ([`EditorPolicy::pick_image`]). Each is linked as a dropped file is, all
+	/// in one change.
+	pub fn insert_files_at_caret(
+		&mut self,
+		ui: &mut stencil_ui::Document,
+		doc: &mut Document,
+		files: &[PathBuf],
+	) -> Vec<Transaction> {
+		let link = chrome::clipboard::link_files_at_head(ui, self.root, files);
+		self.run_edit(ui, doc, link)
 	}
 
 	/// Runs `cmd` for the host: the transactions it applied to `doc`, in
