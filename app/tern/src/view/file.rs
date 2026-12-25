@@ -257,7 +257,7 @@ use opening::*;
 pub use opening::{Held, open_held};
 pub use opening::{associations, goto, moved, open, open_files, open_from, removed};
 use paste::*;
-pub use paste::{paste_markdown_image, pasted_markdown, takes_markdown};
+pub use paste::{paste_markdown_image, pasted_markdown, takes_image, takes_markdown};
 #[cfg(desktop)]
 pub(crate) use paths::resolve_job;
 pub(super) use paths::{HubPath, linked_file};
@@ -381,6 +381,9 @@ pub struct Files {
 	last_handle:          u64,
 	/// Stats [`stat`] asked, by ticket, and where each answer goes.
 	stats:                Vec<(u64, StatReply)>,
+	/// Pasted images on their way to their notes' hubs, by ticket, and the
+	/// block and note each goes into ([`save_with_note`]).
+	note_images:          Vec<(u64, u64, FileRef)>,
 	/// Byte fetches of blocks that ended ([`fetch_bytes`]): block, key,
 	/// bytes or why not.
 	arrived:              Vec<(u64, String, Fetched)>,

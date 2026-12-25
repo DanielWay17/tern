@@ -120,6 +120,11 @@ changed on disk is never saved over.
 session, beside the focused block. **Session note** shows the session's own
 note, which every tab of the session reaches.
 
+Paste an image into a note to show it at the cursor. Tern keeps a copy with the
+note, on the note's host, up to 20 MB per image as PNG. Paste in the formatted
+view: the Markdown source takes no images. A remote host needs a Tern that
+keeps images too; update it if the paste fails.
+
 ## Language servers
 
 Open a source file to start an installed language server on **the host that owns the file**.

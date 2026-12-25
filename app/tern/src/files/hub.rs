@@ -98,7 +98,10 @@
 //! edit (and when its last window closes it, and before it stops), with
 //! no check against the disk and no journal (the save is as frequent and
 //! as atomic): a note is never dirty. [`Request::DeleteNote`] removes one;
-//! Save As turns one into an ordinary file (the note file goes). A note
+//! Save As turns one into an ordinary file (the note file goes). An image
+//! pasted into a note ([`Request::SaveNoteImage`]) is kept beside it as
+//! `<notes dir>/<id>-<n>.png`; the note links to it by that name, and
+//! [`Request::Bytes`] of `note:<name>` reads it. A note
 //! whose deletion never arrived (its window's link was down and the window
 //! went away) is found once per hub lifetime by [`Hub::reconcile_notes`]:
 //! the daemon hands it the notes its first structure names, and note files
@@ -130,8 +133,9 @@ use super::{
 	disk::{self, Blocks},
 	journal,
 	wire::{
-		CHUNK, DISK, Disk, DiskChange, EntryKind, Error, GitBases, Meta, NOTE_PREFIX, REPLACE,
-		ReplaceError, ReplaceTarget, Reply, Request, SaveFailure, note_id,
+		CHUNK, DISK, Disk, DiskChange, EntryKind, Error, GitBases, MAX_NOTE_IMAGE_BYTES, Meta,
+		NOTE_PREFIX, REPLACE, ReplaceError, ReplaceTarget, Reply, Request, SaveFailure,
+		is_note_image, note_id,
 	},
 };
 use crate::{daemon::outbox::Outbox, pb};
@@ -521,6 +525,56 @@ impl Notes {
 	fn file(&self, id: &str) -> PathBuf {
 		self.dir.join(format!("{id}.md"))
 	}
+
+	/// The file a read of `path` by range means: an image kept with a note
+	/// (`note:<name>`), else the path itself. `None` for any other `note:`
+	/// path.
+	fn readable(&self, path: &str) -> Option<PathBuf> {
+		match path.strip_prefix(NOTE_PREFIX) {
+			Some(name) => is_note_image(name).then(|| self.dir.join(name)),
+			None => Some(expand_home(path)),
+		}
+	}
+}
+
+/// Keeps `png` with note `id`, whose file is `note`, as `<id>-<n>.png`
+/// beside it (the first free `n`): the image's file name.
+fn save_note_image(note: &Path, id: &str, png: &[u8]) -> Result<String, Error> {
+	use std::io::Write as _;
+	if png.len() > MAX_NOTE_IMAGE_BYTES {
+		return Err(Error::TooLarge(png.len() as u64));
+	}
+	if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+		return Err(Error::Io(String::from("not a PNG image")));
+	}
+	let mut n = 1u64;
+	let (name, path, mut file) = loop {
+		let name = format!("{id}-{n}.png");
+		let path = note.with_file_name(&name);
+		match stencil_os::fs::private_files()
+			.write(true)
+			.create_new(true)
+			.open(&path)
+		{
+			Ok(file) => break (name, path, file),
+			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => n += 1,
+			Err(error) => return Err(error.into()),
+		}
+	};
+	// The note is looked for last: one deleted meanwhile takes no image,
+	// which nothing would remove.
+	let kept = file
+		.write_all(png)
+		.and_then(|()| file.sync_all())
+		.and_then(|()| std::fs::metadata(note));
+	drop(file);
+	if let Err(error) = kept {
+		if let Err(error) = std::fs::remove_file(&path) {
+			tracing::warn!(path = %path.display(), error = %error, "cannot remove unkept note image");
+		}
+		return Err(error.into());
+	}
+	Ok(name)
 }
 
 /// Removes the note files (`<id>.md`) in `dir` whose id is not in `keep`
@@ -1729,8 +1783,10 @@ impl State {
 				self.resume(conn, id, &path, handle, replica, version);
 			},
 			Request::Bytes { id, path, offset, len } => {
+				let Some(path) = self.notes.readable(&path) else {
+					return sink.send(Reply::Failed { id, error: Error::Denied });
+				};
 				self.pool.run(move || {
-					let path = expand_home(&path);
 					let result =
 						disk::read_range(&path, offset, len, CHUNK, |offset, bytes, size, last| {
 							sink.send(Reply::Bytes { id, offset, bytes: bytes.into(), size, last });
@@ -2073,6 +2129,26 @@ impl State {
 				{
 					self.delete_note(&path);
 				}
+			},
+			Request::SaveNoteImage { id, path, png } => {
+				// Failed, not refused: the window waits for this request's end.
+				let edits = self
+					.conns
+					.get(&conn)
+					.is_some_and(|c| c.access == Access::Edit);
+				let Some(note) = note_id(&path).filter(|_| edits).map(str::to_owned) else {
+					return sink.send(Reply::Failed { id, error: Error::Denied });
+				};
+				let file = self.notes.file(&note);
+				self.pool.run(move || {
+					sink.send(match save_note_image(&file, &note, &png) {
+						Ok(name) => Reply::NoteImage { id, name },
+						Err(error) => {
+							tracing::warn!(path = %file.display(), error = %error, "cannot keep note image");
+							Reply::Failed { id, error }
+						},
+					});
+				});
 			},
 			Request::LspConfig { config } => {
 				// Launch settings can name an executable: read-only clients

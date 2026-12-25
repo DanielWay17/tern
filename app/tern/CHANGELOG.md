@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+- **Images in notes**: paste a screenshot into a note, on this computer or a remote host, and it stays with the note
+
 ## 1.0.4
 
 ### Added

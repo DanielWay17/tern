@@ -324,6 +324,7 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 			crate::view::palette::workspace_symbols_found(app, ticket, &root, symbols, done);
 			false
 		},
+		FileEvent::NoteImage { ticket, name } => note_image_saved(app, ticket, Some(&name)),
 		FileEvent::Stat { ticket, stat, .. } => {
 			if let Some(at) = app.files.stats.iter().position(|(t, _)| *t == ticket) {
 				let (_, reply) = app.files.stats.swap_remove(at);
@@ -617,6 +618,10 @@ pub(super) fn apply(app: &mut Tern, event: FileEvent, now: f64) -> bool {
 				return true;
 			}
 			if crate::view::termlinks::answer(app, ticket, None) {
+				return true;
+			}
+			if note_image_saved(app, ticket, None) {
+				tracing::warn!(id = ticket, error = %error, "pasted image not kept with its note");
 				return true;
 			}
 			if let Some(at) = app.files.fetches.iter().position(|f| f.ticket == ticket) {

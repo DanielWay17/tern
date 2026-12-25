@@ -116,7 +116,7 @@ pub(in crate::view) fn policy(app: &Tern, id: u64) -> EditorPolicy {
 				return false;
 			};
 			crate::view::defer(doc, move |app| {
-				paste_image_with(app, id, &image);
+				paste_image_with(app, id, image);
 			});
 			true
 		})),
@@ -360,11 +360,15 @@ pub(in crate::view) fn view_diagram(app: &mut Tern, _id: u64, source: &str) {
 }
 
 /// Saves pasted `image` beside file block `id` and inserts its Markdown image
-/// link.
-pub(super) fn paste_image_with(app: &mut Tern, id: u64, image: &stencil_window::Image) -> bool {
+/// link; a note's image goes to its hub first ([`save_with_note`]).
+pub(super) fn paste_image_with(app: &mut Tern, id: u64, image: stencil_window::Image) -> bool {
 	#[cfg(native)]
 	{
-		let Some(name) = save_pasted(app, id, image) else {
+		if let Some(note) = shown_note(app, id) {
+			save_with_note(app, id, note, image);
+			return true;
+		}
+		let Some(name) = save_pasted(app, id, &image) else {
 			stencil_kit::toast(
 				&mut app.ui,
 				&stencil_i18n::tr!("files_carly.file_editor_host.the_pasted_image_can_t_be_saved_here"),
@@ -372,22 +376,7 @@ pub(super) fn paste_image_with(app: &mut Tern, id: u64, image: &stencil_window::
 			);
 			return false;
 		};
-		let txs = file_handle(app, id)
-			.and_then(|handle| {
-				handle.with(&mut app.ui, |ui, view, doc| {
-					let doc = doc?;
-					let md = view.markdown()?;
-					md.with_view(ui, |ui, md| md.insert_image(ui, doc, &name))
-				})
-			})
-			.flatten()
-			.unwrap_or_default();
-		for tx in &txs {
-			super::code_host::edited(app, id, tx);
-		}
-		if !txs.is_empty() {
-			super::code_host::selection_changed(app, id);
-		}
+		insert_image(app, id, &name);
 		true
 	}
 	#[cfg(wasm)]
@@ -395,6 +384,28 @@ pub(super) fn paste_image_with(app: &mut Tern, id: u64, image: &stencil_window::
 		let _ = (app, id, image);
 		false
 	}
+}
+
+/// Inserts an image linking to `name` at the caret of file block `id`'s
+/// Markdown view; whether it went in.
+pub(super) fn insert_image(app: &mut Tern, id: u64, name: &str) -> bool {
+	let txs = file_handle(app, id)
+		.and_then(|handle| {
+			handle.with(&mut app.ui, |ui, view, doc| {
+				let doc = doc?;
+				let md = view.markdown()?;
+				md.with_view(ui, |ui, md| md.insert_image(ui, doc, name))
+			})
+		})
+		.flatten()
+		.unwrap_or_default();
+	for tx in &txs {
+		super::code_host::edited(app, id, tx);
+	}
+	if !txs.is_empty() {
+		super::code_host::selection_changed(app, id);
+	}
+	!txs.is_empty()
 }
 
 /// Opens the phone record sheet for row `record` of file block `id`.
